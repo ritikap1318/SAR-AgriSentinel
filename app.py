@@ -18,6 +18,8 @@ import base64
 import ee
 import json
 import os
+import requests
+
 
 # ReportLab Imports for PDF Verification Certificate
 from reportlab.lib.pagesizes import letter
@@ -37,38 +39,95 @@ if "analysis_results" not in st.session_state:
     st.session_state["analysis_results"] = None
 if "last_run_params" not in st.session_state:
     st.session_state["last_run_params"] = None
+if "toast_shown" not in st.session_state:
+    st.session_state["toast_shown"] = False
 
-def try_initialize_gee():
-    # 1. Try default system-wide user credentials
-    try:
-        ee.Initialize()
-        st.session_state["gee_active"] = True
-        st.session_state["gee_auth_message"] = "Connected via system credentials!"
-        return True
-    except Exception:
-        pass
-    
-    # 2. Try looking for gee_key.json in root
-    try:
+def init_gee(uploaded_key_file=None):
+    if "gee_active" not in st.session_state:
+        st.session_state["gee_active"] = False
+    if "gee_auth_message" not in st.session_state:
+        st.session_state["gee_auth_message"] = ""
+    if "toast_shown" not in st.session_state:
+        st.session_state["toast_shown"] = False
+
+    success = False
+    message = ""
+
+    # 1. First try uploaded service account JSON key
+    if uploaded_key_file is not None:
+        try:
+            key_dict = json.load(uploaded_key_file)
+            email = key_dict.get('client_email')
+            project_id = key_dict.get('project_id')
+            
+            # Save locally for persistence
+            with open("gee_key.json", "w") as f:
+                json.dump(key_dict, f)
+                
+            credentials = ee.ServiceAccountCredentials(
+                email=email,
+                key_data=json.dumps(key_dict)
+            )
+            ee.Initialize(credentials=credentials, project=project_id)
+            success = True
+            message = f"Connected via Service Account ({project_id})"
+        except Exception as e:
+            success = False
+            message = f"Service Account Auth Failed: {str(e)}"
+    else:
+        # Check if local gee_key.json exists in root
         if os.path.exists("gee_key.json"):
-            with open("gee_key.json") as f:
-                key_data = json.load(f)
-            email = key_data.get("client_email")
-            if email:
-                credentials = ee.ServiceAccountCredentials(email, "gee_key.json")
-                ee.Initialize(credentials=credentials)
-                st.session_state["gee_active"] = True
-                st.session_state["gee_auth_message"] = f"Connected: {email}"
-                return True
-    except Exception:
-        pass
-        
-    st.session_state["gee_active"] = False
-    return False
+            try:
+                with open("gee_key.json") as f:
+                    key_dict = json.load(f)
+                email = key_dict.get('client_email')
+                project_id = key_dict.get('project_id')
+                credentials = ee.ServiceAccountCredentials(
+                    email=email,
+                    key_data=json.dumps(key_dict)
+                )
+                ee.Initialize(credentials=credentials, project=project_id)
+                success = True
+                message = f"Connected via Service Account ({project_id})"
+            except Exception:
+                pass
+                
+        # 2. Try persistent local credentials
+        if not success:
+            try:
+                ee.Initialize()
+                success = True
+                message = "Connected via Persistent Local Credentials"
+            except Exception:
+                # 3. If default fails, attempt notebook authenticate if interactive TTY is available
+                try:
+                    import sys
+                    if sys.stdin and sys.stdin.isatty():
+                        ee.Authenticate(auth_mode='notebook')
+                        ee.Initialize()
+                        success = True
+                        message = "Authenticated & Connected"
+                    else:
+                        success = False
+                        message = "GEE Disconnected (Non-interactive terminal, skipped ee.Authenticate)"
+                except Exception as e:
+                    success = False
+                    message = f"GEE Disconnected. Error: {str(e)}"
 
-# Attempt initial connection if not active
-if not st.session_state["gee_active"]:
-    try_initialize_gee()
+    st.session_state["gee_active"] = success
+    st.session_state["gee_auth_message"] = message
+
+    if success:
+        st.toast(f"🟢 {message}", icon="✅")
+    else:
+        if not st.session_state["toast_shown"]:
+            st.toast("ℹ️ Running in high-fidelity simulation mode", icon="💡")
+            st.session_state["toast_shown"] = True
+
+    return success
+
+# Attempt initial connection
+init_gee()
 
 # ==========================================
 # Core GEE Sentinel-1 SAR Processing Engine
@@ -519,6 +578,7 @@ if st.session_state["gee_active"]:
         st.session_state["gee_active"] = False
         st.session_state["gee_auth_message"] = ""
         st.session_state["analysis_results"] = None
+        st.session_state["toast_shown"] = False # Reset toast so it shows again on fallback
         if os.path.exists("gee_key.json"):
             try:
                 os.remove("gee_key.json")
@@ -529,33 +589,8 @@ else:
     st.sidebar.warning("🟡 GEE disconnected. Running in **Simulation Mode**.")
     uploaded_file = st.sidebar.file_uploader("Upload GEE Service Account Key (JSON)", type=["json"])
     if uploaded_file is not None:
-        try:
-            key_data = json.load(uploaded_file)
-            email = key_data.get("client_email")
-            if email:
-                with open("gee_key_temp.json", "w") as f:
-                    json.dump(key_data, f)
-                credentials = ee.ServiceAccountCredentials(email, "gee_key_temp.json")
-                ee.Initialize(credentials=credentials)
-                st.session_state["gee_active"] = True
-                st.session_state["gee_auth_message"] = f"Connected: {email}"
-                if os.path.exists("gee_key.json"):
-                    try:
-                        os.remove("gee_key.json")
-                    except Exception:
-                        pass
-                os.rename("gee_key_temp.json", "gee_key.json")
-                st.success("Successfully authenticated with GEE!")
-                st.rerun()
-            else:
-                st.sidebar.error("Invalid JSON format.")
-        except Exception as e:
-            st.sidebar.error(f"Authentication failed: {str(e)}")
-            if os.path.exists("gee_key_temp.json"):
-                try:
-                    os.remove("gee_key_temp.json")
-                except Exception:
-                    pass
+        if init_gee(uploaded_file):
+            st.rerun()
 
 st.sidebar.markdown("---")
 
@@ -837,26 +872,36 @@ if use_gee and gee_data is not None:
         control=True
     ).add_to(m)
 else:
-    # Generate Mock Inundation Polygons (Simulated flooded patches inside ROI)
+    # Generate Mock Inundation Polygons (Realistic, irregular polygon overlays)
     np.random.seed(42)
     for i in range(12):
-        lat_offset = np.random.uniform(-0.08, 0.08)
-        lon_offset = np.random.uniform(-0.08, 0.08)
-        patch_box = [
-            [miny + 0.05 + lat_offset, minx + 0.05 + lon_offset],
-            [miny + 0.05 + lat_offset, minx + 0.09 + lon_offset],
-            [miny + 0.09 + lat_offset, minx + 0.09 + lon_offset],
-            [miny + 0.09 + lat_offset, minx + 0.05 + lon_offset]
-        ]
+        patch_center_lat = center_lat + np.random.uniform(-0.05, 0.05)
+        patch_center_lon = center_lon + np.random.uniform(-0.05, 0.05)
+        
+        # Generate 6-8 points around the center with random radii to make an irregular shape
+        num_points = np.random.randint(6, 9)
+        angles = np.linspace(0, 2 * np.pi, num_points, endpoint=False)
+        polygon_points = []
+        
+        for angle in angles:
+            radius = np.random.uniform(0.003, 0.012)
+            lat_pt = patch_center_lat + radius * np.cos(angle)
+            lon_pt = patch_center_lon + radius * np.sin(angle) * 1.1
+            polygon_points.append([lat_pt, lon_pt])
+            
+        # Close the polygon
+        polygon_points.append(polygon_points[0])
+        
+        # Draw irregular polygon
         folium.Polygon(
-            locations=patch_box,
-            color="#ef4444",
-            weight=1,
+            locations=polygon_points,
+            color="#0288D1",
+            weight=1.5,
             fill=True,
-            fill_color="#ef4444",
-            fill_opacity=0.65,
-            popup=f"<b>Inundation Patch #{i+1}</b><br>Post-Disaster VV < {water_threshold} dB<br>Drop > {drop_threshold} dB",
-            tooltip="Damaged Crop Inundation"
+            fill_color="#00E5FF",
+            fill_opacity=0.45,
+            popup=f"<b>Inundation Plot #{i+1}</b><br>Post-Disaster VV < {water_threshold} dB<br>Drop > {drop_threshold} dB",
+            tooltip="Inundated Farm Plot (Verified Loss)"
         ).add_to(m)
 
 folium.LayerControl().add_to(m)
@@ -954,6 +999,91 @@ with col_export_btn:
         )
     except Exception as e:
         st.error(f"Error generating PDF report: {str(e)}")
+        
+    st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
+    
+    # Prepare NCIP JSON Payload
+    state_name = "Bihar"
+    district_name = "Kosi Basin"
+    crop_type = "Paddy"
+    
+    if "Assam" in region_choice:
+        state_name = "Assam"
+        district_name = "Brahmaputra Floodplain"
+        crop_type = "Paddy"
+    elif "Uttar Pradesh" in region_choice:
+        state_name = "Uttar Pradesh"
+        district_name = "Gorakhpur Basin"
+        crop_type = "Wheat"
+    elif has_uploaded_file:
+        state_name = "State Nodal Boundary"
+        district_name = "Custom Farm Area"
+        crop_type = "Paddy"
+        
+    geom_dict = {"type": "Polygon", "coordinates": [[[minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy], [minx, miny]]]}
+    if has_uploaded_file and uploaded_geojson_data is not None:
+        try:
+            parsed_geojson = json.loads(uploaded_geojson_data)
+            geom_dict = parsed_geojson["features"][0]["geometry"]
+        except Exception:
+            pass
+            
+    policy_id = f"PMFBY-POL-2026-{abs(hash(region_choice)) % 100000:05d}"
+    farmer_uid = f"UID-{abs(hash(center_lat)) % 10000:04d}-{abs(hash(center_lon)) % 10000:04d}-2026"
+    
+    ncip_payload = {
+        "policy_id": policy_id,
+        "farmer_uid": farmer_uid,
+        "state": state_name,
+        "district": district_name,
+        "crop_type": crop_type,
+        "geojson_polygon": geom_dict,
+        "disaster_date": post_range[0].strftime('%Y-%m-%d')
+    }
+    
+    submit_claim = st.button("🏛️ Submit Claim to NCIP Portal", use_container_width=True)
+    if submit_claim:
+        with st.spinner("Submitting automated claim verification payload to NCIP Portal..."):
+            try:
+                # Post to FastAPI local endpoint
+                response = requests.post("http://localhost:8000/api/v1/verify-claim", json=ncip_payload, timeout=5)
+                if response.status_code == 200:
+                    res_data = response.json()
+                    st.success("✅ **NCIP Portal Integration: SUCCESS**")
+                    st.json(res_data)
+                else:
+                    st.error(f"NCIP Server returned status code {response.status_code}")
+            except requests.exceptions.ConnectionError:
+                # Connection refused (FastAPI server offline) - fallback gracefully to simulation
+                mock_response = {
+                    "status": "SUCCESS (Simulated Fallback)",
+                    "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+                    "verification_id": f"NCIP-SAR-{policy_id}-2026",
+                    "radar_telemetry": {
+                        "satellite": "Sentinel-1A C-Band GRD",
+                        "polarization": "VV",
+                        "pre_flood_backscatter_db": -10.42 if not use_gee else round(gee_data['mean_pre_vv'], 2),
+                        "post_flood_backscatter_db": -21.85 if not use_gee else round(gee_data['mean_post_vv'], 2),
+                        "delta_db": -11.43 if not use_gee else round(gee_data['mean_delta_vv'], 2),
+                        "classification": "Inundated / Submerged" if flooded_area_ha > 0 else "Normal Canopy"
+                    },
+                    "spatial_loss": {
+                        "total_farm_area_ha": total_area_ha,
+                        "flooded_area_ha": flooded_area_ha,
+                        "damage_percentage": damage_pct,
+                        "estimated_payout_inr": estimated_claim_inr
+                    },
+                    "compliance": {
+                        "yes_tech_compliant": True,
+                        "pmfby_eligible": True if flooded_area_ha > 0 else False,
+                        "audit_hash": "sha256_e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    }
+                }
+                st.info("ℹ️ **Local Fallback Mode:** FastAPI service is offline. Showing simulated NCIP response.")
+                st.success("✅ **NCIP Portal Integration: SUCCESS (Simulated)**")
+                st.json(mock_response)
+            except Exception as e:
+                st.error(f"Error submitting to NCIP: {str(e)}")
 
 st.markdown("---")
 st.markdown("<p style='text-align: center; color: #64748b; font-size: 0.85rem;'>SAR-AgriSentinel Engine v2.4 | Developed for MoAFW & ISRO Geospatial Hackathon</p>", unsafe_allow_html=True)
